@@ -1538,50 +1538,26 @@ namespace LarpLauncher
 
         private void ApplyRecommendedPreset(string arch, long vramMb)
         {
-            int defRes = 0, defConsole = 0, defUpscaler = 0, defFg = 0, defBudget = 0;
-            bool defRtOff = false, defWave32 = false;
-
-            if (arch == "NVIDIA")
-            {
-                defUpscaler = 1;
-                defFg = 4;
-                if (vramMb > 0 && vramMb <= 9000) { defRes = 2; defConsole = 1; defBudget = 3; }
-                else if (vramMb > 0 && vramMb <= 13000) { defRes = 1; defBudget = 2; }
-            }
-            else if (arch == "RDNA4")
-            {
-                if (vramMb > 0 && vramMb <= 9000) { defRes = 2; defConsole = 1; defFg = 4; defBudget = 3; }
-            }
-            else if (arch == "RDNA3")
-            {
-                if (vramMb > 0 && vramMb <= 9000) { defRes = 2; defConsole = 1; defFg = 4; defBudget = 3; }
-                else if (vramMb > 0 && vramMb <= 13000) { defRes = 1; defFg = 4; defBudget = 2; }
-                else { defRes = 1; defFg = 0; defBudget = 0; }
-            }
-            else if (arch == "RDNA2")
-            {
-                defFg = 4;
-                defWave32 = true; // Prevent RDNA2 Wave64 shader compilation crash
-                if (vramMb > 0 && vramMb <= 9000) { defRes = 2; defConsole = 1; defBudget = 3; defRtOff = true; }
-                else if (vramMb > 0 && vramMb <= 13000) { defRes = 1; defBudget = 2; }
-                else { defRes = 1; defBudget = 1; }
-            }
-            else if (arch == "RDNA1")
-            {
-                defRes = 2; defConsole = 1; defFg = 4; defBudget = 3; defRtOff = true; defWave32 = true;
-            }
-            else if (vramMb > 0 && vramMb <= 9000)
-            {
-                defRes = 2; defConsole = 1; defFg = 4; defBudget = 3;
-            }
+            // Match upstream larp (options.ini + crates/larp-game/src/settings.rs) defaults:
+            // resolution=default, frame_rate=60, console=series-x, upscaler=DLSS if NVIDIA else FSR,
+            // scale=performance (0.5), frame_generation=off, sharpening=off, stream_budget=default, RT=on.
+            int defRes = 5;      // 游戏默认 (default)
+            int defFps = 2;      // 60 FPS
+            int defConsole = 0;  // Xbox Series X
+            int defUpscaler = (arch == "NVIDIA") ? 1 : 0; // DLSS on NVIDIA, else FSR
+            int defScale = 4;    // 性能 Performance (50%)
+            int defFg = 4;       // 关闭 (off)
+            int defBudget = 0;   // 游戏原生默认 (default)
+            bool defRtOff = false;
+            bool defWave32 = (arch == "RDNA2" || arch == "RDNA1"); // Keep RDNA 1/2 compile stability guard
 
             cmbRes.SelectedIndex = defRes;
-            cmbFps.SelectedIndex = 0;
+            cmbFps.SelectedIndex = defFps;
             cmbConsole.SelectedIndex = defConsole;
             cmbUpscaler.SelectedIndex = defUpscaler;
-            cmbScale.SelectedIndex = 0;
+            cmbScale.SelectedIndex = defScale;
             cmbFg.SelectedIndex = defFg;
-            cmbSharp.SelectedIndex = 5;
+            cmbSharp.SelectedIndex = 5; // 关闭 (off)
             cmbBudget.SelectedIndex = defBudget;
             chkRtOff.Checked = defRtOff;
             chkWave32.Checked = defWave32;
@@ -1661,8 +1637,8 @@ namespace LarpLauncher
             cmbSharp.SelectedIndex = ParseIdx(map, "sharp", cmbSharp.SelectedIndex, cmbSharp.Items.Count);
             cmbBudget.SelectedIndex = ParseIdx(map, "budget", cmbBudget.SelectedIndex, cmbBudget.Items.Count);
 
-            chkNoMotionBlur.Checked = !map.ContainsKey("no_motion_blur") || map["no_motion_blur"] == "1";
-            chkHdr.Checked = !map.ContainsKey("hdr") || map["hdr"] == "1";
+            chkNoMotionBlur.Checked = map.ContainsKey("no_motion_blur") && map["no_motion_blur"] == "1";
+            chkHdr.Checked = map.ContainsKey("hdr") && map["hdr"] == "1";
             chkPrepare.Checked = !map.ContainsKey("prepare") || map["prepare"] == "1";
             chkSkipIntro.Checked = !map.ContainsKey("skip_intro") || map["skip_intro"] == "1";
             chkPerfOverlay.Checked = map.ContainsKey("perf_overlay") && map["perf_overlay"] == "1";

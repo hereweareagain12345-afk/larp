@@ -4,8 +4,8 @@
 
 | Package / 安装包 | Target GPU / 适用显卡 | Size / 大小 | SHA-256 |
 |---|---|---|---|
-| `larp-amd-portable-v2026.12.06.zip` | AMD Radeon RX 5000–9000 (RDNA 1–4) | 140.12 MB | `13F5C78F5858BFD982250F0A5D03D8969E3E4641D0A89439E58EF07CB476DE18` |
-| `larp-nvidia-portable-v2026.12.06.zip` | NVIDIA GeForce RTX 20–50 & GTX | 144.89 MB | `DDB38754B1B257528F854AEFD7F82EE1117B30D8096F359F5FC7F16351DEB1B9` |
+| `larp-amd-portable-v2026.12.06.zip` | AMD Radeon RX 5000–9000 (RDNA 1–4) | 140.12 MB | `9562D67A219B4E1A5D60BBF71CE72B5B3221E09DC13D90A8162779EF86BB1204` |
+| `larp-nvidia-portable-v2026.12.06.zip` | NVIDIA GeForce RTX 20–50 & GTX | 144.89 MB | `4792D61DB351C686988F9FD779702D2850A69E10A81A139A33CEA3E107383AD4` |
 
 > **Important / 重要提示**: Extract to an **ASCII-only** folder (e.g. `D:\gta\larp-amd` or `D:\gta\larp-nvidia`). Non-ASCII / Chinese characters in the path cause NVIDIA NGX (DLSS / Frame Generation) to fail with `-1160773628`.
 
