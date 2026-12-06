@@ -192,6 +192,8 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+// Ray-traced sun shadows on Low produce blocky shadow tiles; keep Medium as the floor.
+const RT_SUN_QUALITY: &[Choice] = &[c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -569,7 +571,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun (Medium floor avoids blocky tiles).", 0x588, Kind::I32, RT_SUN_QUALITY, When::Now),
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),

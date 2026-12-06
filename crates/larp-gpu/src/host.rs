@@ -14460,13 +14460,25 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
 }
 
 fn pump() {
+    // Keep display and system awake while the game window is running (e.g. controller play).
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+
     let mut message = MSG::default();
-    // SAFETY: the standard message loop of this thread's window.
+    // SAFETY: the standard message loop of this thread's window; SetThreadExecutionState
+    // is thread-scoped and cleared back to ES_CONTINUOUS when the loop exits.
     unsafe {
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        SetThreadExecutionState(ES_CONTINUOUS);
     }
 }
 

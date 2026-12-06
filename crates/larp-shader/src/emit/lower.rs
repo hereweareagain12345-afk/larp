@@ -12583,9 +12583,27 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
-                    let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    // v_interp_p2_f16: apply VOP3 output modifiers (omod, clamp) before
+                    // narrowing to f16, then write into the half selected by op_sel bit 3
+                    // (low or high 16 bits, preserving the other half). Fixes blocky
+                    // smoke/fire/blood/window artifacts caused by ignoring omod/clamp and
+                    // always writing low_half.
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    if let Fields::Valu(v) = &inst.fields {
+                        match v.omod {
+                            0 => {}
+                            k => {
+                                let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
+                                let k = self.s.m.f32(factor.to_bits());
+                                f = self.s.m.bin(self.cur, Bin::Mul, f, k);
+                            }
+                        }
+                        if v.clamp {
+                            f = self.unary(7, f);
+                        }
+                    }
+                    let h16 = to_f16(self, f);
+                    return self.write_half(inst, h16, None);
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;

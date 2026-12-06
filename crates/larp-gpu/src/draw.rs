@@ -950,6 +950,42 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
+    /// Persistent table tracking: whether this cache entry was touched since
+    /// the last command-list reset, and how many consecutive resets it has
+    /// gone unused (freed after 16 idle resets to cap long-session RAM growth).
+    used_since_reset: bool,
+    idle_resets: u8,
+}
+
+impl Built {
+    fn has_storage(&self) -> bool {
+        self.entries.capacity() > 0
+            || self.owing.capacity() > 0
+            || self.at.capacity() > 0
+            || self.words.capacity() > 0
+            || self.bytes.capacity() > 0
+            || self.records.capacity() > 0
+            || self.before.capacity() > 0
+            || self.before_bytes.capacity() > 0
+            || self.found.capacity() > 0
+    }
+
+    fn release_storage(&mut self) {
+        self.made = false;
+        self.count = 0;
+        self.owed = 0;
+        self.prior = false;
+        self.layout = 0;
+        self.entries = Vec::new();
+        self.owing = Vec::new();
+        self.at = Vec::new();
+        self.words = Vec::new();
+        self.bytes = Vec::new();
+        self.records = Vec::new();
+        self.before = Vec::new();
+        self.before_bytes = Vec::new();
+        self.found = Vec::new();
+    }
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -2117,7 +2153,22 @@ impl State {
         root_uav_slots.reuse();
         // (Kept with their vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        persistent.iter_mut().for_each(|b| b.made = false);
+        // Free persistent descriptor-table copies unused for 16 consecutive
+        // list resets so long-session RAM usage does not grow unboundedly.
+        const PERSISTENT_IDLE_RESETS: u8 = 16;
+        for b in persistent.iter_mut() {
+            b.made = false;
+            if b.used_since_reset {
+                b.used_since_reset = false;
+                b.idle_resets = 0;
+            } else if b.has_storage() {
+                b.idle_resets = b.idle_resets.saturating_add(1);
+                if b.idle_resets >= PERSISTENT_IDLE_RESETS {
+                    b.release_storage();
+                    b.idle_resets = 0;
+                }
+            }
+        }
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
@@ -5567,7 +5618,10 @@ impl State {
                 if self.persistent.len() <= i {
                     self.persistent.resize_with(i + 1, Box::default);
                 }
-                &mut self.persistent[i]
+                let b = &mut self.persistent[i];
+                b.used_since_reset = true;
+                b.idle_resets = 0;
+                b
             }
         }
     }
