@@ -23,16 +23,64 @@ use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    let _ = CACHE_DIR.set(dir.clone());
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+    }
+}
+
+/// Removes stale shader/pipeline-blob buckets when the translator build key changes,
+/// preventing multi-GB disk bloat across upgrades while preserving `created-pipelines.bin`.
+fn prune_if_build_changed(build_bytes: &[u8; 32]) {
+    let Some(shader_dir) = CACHE_DIR.get() else {
+        return;
+    };
+    let stamp = shader_dir.join(".build-key");
+    let mut hex = String::with_capacity(64);
+    for b in build_bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    if let Ok(prev) = std::fs::read_to_string(&stamp)
+        && prev.trim() == hex
+    {
+        return;
+    }
+    let mut removed_buckets = 0usize;
+    if let Ok(entries) = std::fs::read_dir(shader_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.len() == 2
+                && name.bytes().all(|b| b.is_ascii_hexdigit())
+                && std::fs::remove_dir_all(&path).is_ok()
+            {
+                removed_buckets += 1;
+            }
+        }
+    }
+    if let Some(blob_dir) = crate::pipeline::blobs::dir()
+        && blob_dir.is_dir()
+    {
+        let _ = std::fs::remove_dir_all(&blob_dir);
+    }
+    let _ = std::fs::create_dir_all(shader_dir);
+    let _ = std::fs::write(&stamp, format!("{hex}\n"));
+    if removed_buckets > 0 {
+        tracing::info!(
+            removed_buckets,
+            "shader cache: translator build key changed, pruned stale shader & pipeline blob buckets"
+        );
     }
 }
 
@@ -79,9 +127,13 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
+            u8::from(larp_shader::emit::heap_first_lane()),
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
         ]);
+        for h in larp_shader::emit::heap_nonuniform_programs() {
+            hash.update(&h.to_le_bytes());
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -95,7 +147,9 @@ fn build() -> &'static [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
+        let bytes = *hash.finalize().as_bytes();
+        prune_if_build_changed(&bytes);
+        bytes
     })
 }
 

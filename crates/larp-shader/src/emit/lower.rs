@@ -1998,6 +1998,114 @@ pub fn bvh_fences_enabled() -> bool {
     }
 }
 
+static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU looks like AMD RDNA 2 under Windows: an AMD card
+/// whose driver reports no byte offset views (`D3D12_OPTIONS22`), which every RDNA 2 card that
+/// lost the device did and no RDNA 3 or 4 card does.
+pub fn set_host_rdna2(on: bool) {
+    HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a pixel shader heap index that is not marked non-uniform is read as one value for
+/// the wave (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
+/// on by default on AMD RDNA 2 under Windows (`LARP_HEAP_FIRST_LANE=0|1` overrides).
+pub fn heap_first_lane() -> bool {
+    match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Console shader hashes whose non-constant heap indices are marked non-uniform on AMD RDNA 2
+/// (`3e28ebd6128bd351` = first-cutscene / damage-effect compute crash on RX 6000).
+const RDNA2_HEAP_NONUNIFORM: &[u64] = &[0x3e28_ebd6_128b_d351];
+
+/// Programs whose non-constant heap indices are marked non-uniform (`LARP_HEAP_NONUNIFORM`).
+pub fn heap_nonuniform_programs() -> Vec<u64> {
+    let host = if HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed) {
+        RDNA2_HEAP_NONUNIFORM.to_vec()
+    } else {
+        Vec::new()
+    };
+    let raw = std::env::var("LARP_HEAP_NONUNIFORM").unwrap_or_default();
+    parse_heap_nonuniform(&raw, host, RDNA2_HEAP_NONUNIFORM)
+}
+
+fn parse_heap_nonuniform(raw: &str, host: Vec<u64>, defaults: &[u64]) -> Vec<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return host;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "default" => host,
+        "off" | "0" | "none" | "false" | "no" => Vec::new(),
+        "on" | "1" | "true" | "yes" => defaults.to_vec(),
+        list => {
+            let mut programs = Vec::new();
+            let mut understood = false;
+            for token in list.split(',').map(str::trim) {
+                if token == "default" {
+                    programs.extend(host.iter().copied());
+                    understood = true;
+                    continue;
+                }
+                let digits = token.strip_prefix("0x").unwrap_or(token);
+                if digits.len() == 16
+                    && let Ok(h) = u64::from_str_radix(digits, 16)
+                {
+                    programs.push(h);
+                    understood = true;
+                }
+            }
+            if understood { programs } else { host }
+        }
+    }
+}
+
+#[cfg(test)]
+mod heap_nonuniform_tests {
+    use super::parse_heap_nonuniform as parse;
+    const A: u64 = 0x3e28_ebd6_128b_d351;
+    const B: u64 = 0x3e7c_51f5_a390_d0f0;
+
+    #[test]
+    fn default_and_off() {
+        assert_eq!(parse("", vec![A], &[A]), vec![A]);
+        assert_eq!(parse(" Default ", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("", vec![], &[A]), Vec::<u64>::new());
+        for off in ["off", "0", "NONE", "false", "no"] {
+            assert!(parse(off, vec![A], &[A]).is_empty(), "{off}");
+        }
+        for on in ["on", "1", "TRUE", "yes"] {
+            assert_eq!(parse(on, vec![], &[A]), vec![A], "{on}");
+        }
+    }
+
+    #[test]
+    fn lists_and_junk() {
+        assert_eq!(parse("3e28ebd6128bd351,3e7c51f5a390d0f0", vec![A], &[A]), vec![A, B]);
+        assert_eq!(parse("0x3E7C51F5A390D0F0", vec![A], &[A]), vec![B]);
+        assert_eq!(parse("default, 3e7c51f5a390d0f0", vec![A], &[A]), vec![A, B]);
+        assert_eq!(parse("compute", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("all", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("3e28ebd6", vec![A], &[A]), vec![A]);
+    }
+}
+
+/// Whether the program being emitted ([`super::by_hash::current_hash`]) is one of
+/// [`heap_nonuniform_programs`].
+pub(super) fn heap_nonuniform_here() -> bool {
+    let hash = super::by_hash::current_hash();
+    hash != 0 && heap_nonuniform_programs().contains(&hash)
+}
+
+/// Whether the program is being lowered with console lanes in pairs ([`with_lane_pairs`]).
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -2189,7 +2297,30 @@ pub fn host_uses_wave32() -> bool {
     if LANE_PAIRS.get() {
         return false;
     }
-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+thread_local! {
+    /// See [`with_forced_wave32`].
+    static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the host runs waves of 64 lanes as its widest, and so (AMD RDNA) waves of 32
+/// too: a program may then also be translated with the forms for 32 lanes
+/// ([`with_forced_wave32`]).
+pub(super) fn host_runs_wave64() -> bool {
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
+}
+
+/// Runs `f` (one program's translation) with the forms for a host of 32-lane waves, on a
+/// host whose widest waves are 64 lanes: for a program that does not translate for 64
+/// lanes. What it makes declares its wave size (`WaveSize(32)`, or 64 where it still needs
+/// them), which such a host takes either way.
+pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
+    let was = FORCED_WAVE32.replace(true);
+    let r = f();
+    FORCED_WAVE32.set(was);
+    r
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {

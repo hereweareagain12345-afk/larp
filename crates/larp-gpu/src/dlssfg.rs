@@ -249,11 +249,52 @@ pub fn ask(count: u32) -> u32 {
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=5)) => n,
             _ => 0,
         },
         Relaxed,
     );
+}
+
+/// Whether the user selected Intel XeSS Frame Generation (XeFG).
+pub(crate) fn wants_xefg() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 5
+}
+
+/// Number of frames to generate per title frame when XeFG is active (0: off, 1: 2x, 2: 3x, 3: 4x).
+pub(crate) fn xefg_wanted_frames() -> u32 {
+    if !wants_xefg() || !crate::xefg::proxy_ready() || !crate::dlss::on() {
+        return 0;
+    }
+    ASKED.load(Relaxed).min(MOST_GENERATED)
+}
+
+/// Takes the latest submitted upscaler inputs and camera matrices for XeFG.
+pub(crate) fn take_xefg_input(frame_ms: f32) -> Option<crate::xefg::FrameInput> {
+    let inputs = held(&SUBMITTED).take()?;
+    let view = inputs.camera.as_ref().and_then(|c| View::of(c, &inputs))?;
+    let to_f32 = |m: &M4| -> [f32; 16] {
+        let mut out = [0.0f32; 16];
+        for r in 0..4 {
+            for c in 0..4 {
+                out[r * 4 + c] = m[r][c] as f32;
+            }
+        }
+        out
+    };
+    Some(crate::xefg::FrameInput {
+        depth: inputs.copies.depth.clone(),
+        vectors: inputs.copies.vectors.clone(),
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        jitter: inputs.jitter,
+        vectors_scale: inputs.vectors_scale,
+        view_matrix: to_f32(&view.from_world),
+        projection_matrix: to_f32(&view.to_clip),
+        reset: inputs.reset,
+        frame_ms,
+        keep: inputs.copies,
+    })
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -262,6 +303,20 @@ pub fn status() -> String {
     let asked = asked();
     if asked == 0 {
         return String::new();
+    }
+    if wants_xefg() {
+        if !crate::dlss::on() {
+            return "需要先开启超分（DLSS 或 FSR）。".to_owned();
+        }
+        if crate::xefg::proxy_ready() {
+            let ver = crate::xefg::version_string().unwrap_or_else(|| "3.x".to_owned());
+            let mult = crate::xefg::current_multiplier().max(asked + 1);
+            return format!("Intel XeFG {ver} 已启用（{mult}x 帧生成）。");
+        }
+        return match crate::xefg::available() {
+            Ok(_) => "XeFG 将在下次启动时启用（需要以 XeFG 模式创建交换链）。".to_owned(),
+            Err(why) => format!("XeFG 不可用：{why}"),
+        };
     }
     if let Some(said) = crate::slfg::status() {
         return said;
@@ -516,7 +571,8 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+static COPIES: Mutex<[Option<Arc<InputCopies>>; 4]> = Mutex::new([const { None }; 4]);
+static COPY_RING_IDX: AtomicU32 = AtomicU32::new(0);
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -577,11 +633,16 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 
 /// Our copies for a depth and a motion vector texture of the title: the
 /// ones there are if they fit, else new ones.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource, ring: bool) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
+    let idx = if ring {
+        (COPY_RING_IDX.fetch_add(1, Relaxed) as usize) & 3
+    } else {
+        0
+    };
+    let mut slots = held(&COPIES);
+    if let Some(copies) = slots[idx].as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
         return Some(copies.clone());
     }
     // As the title's, less what only its own use needs: a copy is written
@@ -602,7 +663,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    slots[idx] = Some(made.clone());
     Some(made)
 }
 
@@ -610,15 +671,16 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    let for_xefg = xefg_wanted_frames() > 0;
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    if generated_each() == 0 && !for_xefg && !(crate::slfg::live() && asked() != 0) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let Some(copies) = input_copies(depth, vectors, for_xefg) else { return };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -1413,7 +1475,7 @@ fn forget_inputs() {
     held(&PENDING).clear();
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    *held(&COPIES) = [None, None, None, None];
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -1497,6 +1559,9 @@ pub(crate) fn present(
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
+    if wants_xefg() && crate::xefg::proxy_ready() {
+        return false;
+    }
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
         return false;

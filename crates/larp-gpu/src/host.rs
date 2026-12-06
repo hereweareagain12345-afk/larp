@@ -1776,6 +1776,48 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Picks the host DXGI adapter: `LARP_ADAPTER` substring match if set, else the
+/// first hardware adapter returned by `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`
+/// (avoiding integrated GPUs and virtual display adapters on multi-GPU systems).
+unsafe fn pick_adapter() -> Option<IDXGIAdapter1> {
+    let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
+    let wanted = std::env::var("LARP_ADAPTER")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut first_hw: Option<IDXGIAdapter1> = None;
+    let mut index = 0u32;
+    while let Ok(adapter) =
+        unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }
+    {
+        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+            let is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+            if !is_software {
+                let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..len]);
+                if let Some(ref w) = wanted {
+                    if name.to_ascii_lowercase().contains(w) {
+                        tracing::info!(
+                            adapter = %name,
+                            vendor = format_args!("{:#06x}", desc.VendorId),
+                            vram_mb = desc.DedicatedVideoMemory >> 20,
+                            "host device: selected adapter via LARP_ADAPTER"
+                        );
+                        return Some(adapter);
+                    }
+                } else if first_hw.is_none() {
+                    first_hw = Some(adapter);
+                }
+            }
+        }
+        index += 1;
+    }
+    if let Some(ref w) = wanted {
+        tracing::warn!(wanted = %w, "host device: LARP_ADAPTER did not match any hardware adapter; falling back to high-performance GPU");
+    }
+    first_hw
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -1832,8 +1874,13 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
+        let selected_adapter = pick_adapter();
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        if let Some(ref adapter) = selected_adapter {
+            D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        } else {
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
@@ -1900,9 +1947,26 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        // AMD RDNA 2 under Windows, by what its driver lacks: byte offset views
+        // (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see `crate::byteviews`).
+        let rdna2 = is_amd && {
+            let mut options = [0i32; 4];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_err()
+                || options[1] == 0
+        };
+        larp_shader::emit::set_host_rdna2(rdna2);
         if is_amd {
+            let nonuniform: Vec<String> = larp_shader::emit::heap_nonuniform_programs()
+                .into_iter()
+                .map(|h| format!("{h:016x}"))
+                .collect();
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
+                rdna2,
+                heap_first_lane = larp_shader::emit::heap_first_lane(),
+                heap_nonuniform = ?nonuniform,
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
             );
         }
@@ -13150,6 +13214,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            crate::xefg::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -13297,10 +13362,20 @@ impl Host {
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                } else if crate::xefg::proxy_ready() {
+                    let want = crate::dlssfg::xefg_wanted_frames();
+                    let inp = if want > 0 && !read_now {
+                        crate::dlssfg::take_xefg_input(33.3)
+                    } else {
+                        None
+                    };
+                    crate::xefg::before_present(want, inp);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {
                     crate::slfg::after_present();
+                } else if crate::xefg::proxy_ready() {
+                    crate::xefg::after_present();
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -13369,9 +13444,27 @@ impl Host {
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                None => if crate::dlssfg::wants_xefg() {
+                    match crate::xefg::create_swap_chain(
+                        &self.device,
+                        &self.queues[crate::queues::GRAPHICS],
+                        &factory,
+                        hwnd,
+                        &desc,
+                    ) {
+                        Ok(sc) => sc,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "XeFG: failed to create proxy swap chain; falling back to DXGI");
+                            factory
+                                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                                .cast::<IDXGISwapChain3>()?
+                        }
+                    }
+                } else {
+                    factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?
+                },
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -13395,20 +13488,18 @@ impl Host {
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
-            match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
-                }
-                _ => {}
+            let want_windowed = matches!(display_mode.as_str(), "windowed" | "window");
+            if std::env::var_os("LARP_PREPARE_ONLY").is_none() && !want_windowed {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    WM_APP_BORDERLESS,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+                tracing::info!(
+                    mode = if display_mode.is_empty() { "borderless(default)" } else { display_mode.as_str() },
+                    "display mode: borderless fullscreen queued on window thread"
+                );
             }
             let copy = self.new_list()?;
             copy.close();

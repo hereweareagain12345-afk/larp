@@ -907,7 +907,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-mod blobs;
+pub(crate) mod blobs;
 mod created;
 pub(crate) mod host;
 mod make;

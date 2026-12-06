@@ -126,6 +126,7 @@ pub mod tablefill;
 mod vmcalls;
 mod watch;
 pub mod wcheap;
+pub(crate) mod xefg;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;

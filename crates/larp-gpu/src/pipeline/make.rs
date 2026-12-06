@@ -1005,6 +1005,13 @@ fn progress() {
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
+        let prepare_only = std::env::var_os("LARP_PREPARE_ONLY").is_some_and(|v| v != "0");
+        let progress_file = std::env::var_os("LARP_PROGRESS_FILE");
+        let write_progress = |made: u64, of: u64, done: u8| {
+            if let Some(ref p) = progress_file {
+                let _ = std::fs::write(p, format!("{made}/{of}/{done}"));
+            }
+        };
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -1014,6 +1021,9 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            if prepare_only {
+                write_progress(made, of, 0);
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
@@ -1025,6 +1035,11 @@ fn progress() {
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    if prepare_only {
+                        tracing::info!(made, "LARP_PREPARE_ONLY: flushing pipeline cache and exiting");
+                        write_progress(made, of, 1);
+                        preload_done(made);
+                    }
                     if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
                         preload_done(made);
                     }

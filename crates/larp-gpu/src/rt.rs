@@ -198,6 +198,9 @@ fn ready() -> Option<&'static Ready> {
     if !crate::bvh::hooked() {
         return None;
     }
+    if std::env::var("LARP_RT_OFF").is_ok_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true")) {
+        return None;
+    }
     READY
         .get_or_init(|| {
             let r = make_ready();

@@ -181,6 +181,48 @@ fn hdr(picture: DXGI_FORMAT) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
 }
 
+/// `ffxOverrideVersion`: chained to a creation to pin the runtime to one version.
+#[repr(C)]
+struct OverrideVersion {
+    header: Header,
+    id: u64,
+}
+
+/// The version id `LARP_FSR_FG_VERSION` pins the AMD FSR frame generation runtime to (e.g.
+/// `3.1` or `4.0`), matched against the versions the runtime offers. None if unset or unmatched.
+fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
+    if library != ffx::Library::Amd {
+        return None;
+    }
+    let want = std::env::var("LARP_FSR_FG_VERSION").ok()?;
+    let want = want.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
+    let found = offered
+        .iter()
+        .find(|(_, name)| {
+            name.eq_ignore_ascii_case(want)
+                || name.starts_with(want)
+                    && name.as_bytes().get(want.len()).is_some_and(|b| !b.is_ascii_digit())
+        })
+        .cloned();
+    match &found {
+        Some((_, name)) => {
+            tracing::info!(version = %name, "FSR frame generation: pinned by LARP_FSR_FG_VERSION");
+        }
+        None => {
+            tracing::warn!(
+                want,
+                available = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+                "FSR frame generation: LARP_FSR_FG_VERSION names no version the card offers; the newest is taken"
+            );
+        }
+    }
+    found
+}
+
 /// A frame generation context of the runtime's.
 pub(crate) struct Context {
     /// The runtime that made it.
@@ -264,20 +306,39 @@ impl Context {
         flags: u32,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
-        let mut backend = ffx::backend().ok_or("no host device")?;
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
-        let mut desc = CreateDesc {
-            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
-            flags,
-            display: size,
-            max_render: render,
-            format: ffx::surface_format(format),
+        let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
+            let mut backend = ffx::backend().ok_or("no host device")?;
+            let mut over = OverrideVersion {
+                header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header },
+                id: pin.unwrap_or(0),
+            };
+            let after: *mut Header = if pin.is_some() { &mut over.header } else { &mut backend.header };
+            let mut version = CreateVersion {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after },
+                version: HEADERS_VERSION,
+            };
+            let mut desc = CreateDesc {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
+                flags,
+                display: size,
+                max_render: render,
+                format: ffx::surface_format(format),
+            };
+            let mut handle: ffx::Context = std::ptr::null_mut();
+            // SAFETY: a chain of descriptions that live until the call returns;
+            // no allocation callbacks.
+            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            Ok((result, handle))
         };
-        let mut handle: ffx::Context = std::ptr::null_mut();
-        // SAFETY: a chain of descriptions that live until the call returns;
-        // no allocation callbacks.
-        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+        let pinned = pinned_version(library);
+        let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
+        if pinned.is_some() && (result != OK || handle.is_null()) {
+            tracing::warn!(
+                result,
+                "FSR frame generation: the pinned version was refused; made with the newest instead"
+            );
+            (result, handle) = create(None)?;
+        }
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
         }
