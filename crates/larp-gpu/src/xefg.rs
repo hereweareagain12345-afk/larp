@@ -531,6 +531,7 @@ pub(crate) fn after_present() {
     if r == XEFG_SUCCESS && status.is_frame_gen_enabled != 0 && status.frames_presented > 1 {
         let generated = u64::from(status.frames_presented - 1);
         GENERATED_TOTAL.fetch_add(generated, Relaxed);
+        crate::overlay::perf::presented_extra(generated);
         if !state.logged_first {
             state.logged_first = true;
             tracing::info!(

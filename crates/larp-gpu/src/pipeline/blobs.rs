@@ -577,6 +577,11 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     }
 }
 
+/// The entries given to the writer and not written yet.
+pub(crate) fn queued_writes() -> u64 {
+    COUNTS.queue.load(Relaxed)
+}
+
 /// The entry named `name` is no longer in the queue.
 fn forget(name: &str) {
     if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {

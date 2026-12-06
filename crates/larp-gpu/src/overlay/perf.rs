@@ -56,6 +56,13 @@ pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Extra frames presented by a proxy frame generator (e.g. XeFG) in one Present call.
+pub(crate) fn presented_extra(count: u64) {
+    if count > 0 {
+        PRESENTS.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
 /// The frame line's figures of its last second, as f32 bits (NaN before
 /// the first): the card's busy share in percent, and the megabytes of title
 /// memory a frame copied.
@@ -287,7 +294,8 @@ mod sampler {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
-            let each = crate::dlssfg::generated_each();
+            let each = crate::dlssfg::generated_each()
+                .max(crate::xefg::current_multiplier().saturating_sub(1));
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
                     Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
