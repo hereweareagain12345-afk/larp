@@ -447,7 +447,10 @@ pub(crate) struct State {
     /// its array (`crate::tablefill`): a persistent table is bound again
     /// at whatever slot with no fill, and its list stands while nothing
     /// wrote into it.
-    persistent: Vec<Box<Built>>,
+    persistent: crate::host::FastMap<u32, Box<Built>>,
+    /// Recycled [`Built`] allocations for [`State::persistent`], capped so
+    /// idle lists do not retain per-table scratch buffers indefinitely.
+    built_pool: Vec<Box<Built>>,
     /// What stands in a list's place while [`State::stand`] has it: a list
     /// is taken out and put back by its pointer, at every bind of a table.
     lent: Option<Box<Built>>,
@@ -825,8 +828,14 @@ impl State {
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(|s| s.built.made = false);
-        self.persistent.iter_mut().for_each(|b| b.made = false);
+        self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
+        for (_, mut b) in self.persistent.drain() {
+            b.reuse();
+            if self.built_pool.len() < BUILT_POOL_MOST {
+                self.built_pool.push(b);
+            }
+        }
+        crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
         self.tables_gone = true;
@@ -950,42 +959,6 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
-    /// Persistent table tracking: whether this cache entry was touched since
-    /// the last command-list reset, and how many consecutive resets it has
-    /// gone unused (freed after 16 idle resets to cap long-session RAM growth).
-    used_since_reset: bool,
-    idle_resets: u8,
-}
-
-impl Built {
-    fn has_storage(&self) -> bool {
-        self.entries.capacity() > 0
-            || self.owing.capacity() > 0
-            || self.at.capacity() > 0
-            || self.words.capacity() > 0
-            || self.bytes.capacity() > 0
-            || self.records.capacity() > 0
-            || self.before.capacity() > 0
-            || self.before_bytes.capacity() > 0
-            || self.found.capacity() > 0
-    }
-
-    fn release_storage(&mut self) {
-        self.made = false;
-        self.count = 0;
-        self.owed = 0;
-        self.prior = false;
-        self.layout = 0;
-        self.entries = Vec::new();
-        self.owing = Vec::new();
-        self.at = Vec::new();
-        self.words = Vec::new();
-        self.bytes = Vec::new();
-        self.records = Vec::new();
-        self.before = Vec::new();
-        self.before_bytes = Vec::new();
-        self.found = Vec::new();
-    }
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -1029,11 +1002,43 @@ struct SlotTable {
     built: Box<Built>,
 }
 
+/// Max capacity kept per vector inside a [`Built`] across list resets.
+const BUILT_KEEP_BYTES: usize = 4 << 10;
+/// Max recycled [`Built`] boxes kept per idle [`State`].
+const BUILT_POOL_MOST: usize = 8;
+
+fn reuse_built_vec<T>(v: &mut Vec<T>) {
+    if v.capacity().saturating_mul(std::mem::size_of::<T>()) > BUILT_KEEP_BYTES {
+        *v = Vec::new();
+    } else {
+        v.clear();
+    }
+}
+
+impl Built {
+    /// Empties the built list and drops oversized per-vector capacities so
+    /// idle command lists do not retain megabytes of descriptor-table scratch.
+    fn reuse(&mut self) {
+        self.made = false;
+        self.prior = false;
+        self.owed = 0;
+        reuse_built_vec(&mut self.entries);
+        reuse_built_vec(&mut self.owing);
+        reuse_built_vec(&mut self.at);
+        reuse_built_vec(&mut self.words);
+        reuse_built_vec(&mut self.bytes);
+        reuse_built_vec(&mut self.records);
+        reuse_built_vec(&mut self.before);
+        reuse_built_vec(&mut self.before_bytes);
+        reuse_built_vec(&mut self.found);
+    }
+}
+
 impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
-        self.built.made = false;
+        self.built.reuse();
     }
 }
 
@@ -2094,7 +2099,8 @@ impl State {
             root_uav_slots,
             table_slots,
             persistent,
-            lent: _,
+            built_pool,
+            lent,
             singles,
             list_views,
             tables_gone,
@@ -2151,23 +2157,17 @@ impl State {
         live.end();
         seen.clear();
         root_uav_slots.reuse();
-        // (Kept with their vectors' room: a list reset forgets them.)
+        // (Kept with bounded vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        // Free persistent descriptor-table copies unused for 16 consecutive
-        // list resets so long-session RAM usage does not grow unboundedly.
-        const PERSISTENT_IDLE_RESETS: u8 = 16;
-        for b in persistent.iter_mut() {
-            b.made = false;
-            if b.used_since_reset {
-                b.used_since_reset = false;
-                b.idle_resets = 0;
-            } else if b.has_storage() {
-                b.idle_resets = b.idle_resets.saturating_add(1);
-                if b.idle_resets >= PERSISTENT_IDLE_RESETS {
-                    b.release_storage();
-                    b.idle_resets = 0;
-                }
+        for (_, mut b) in persistent.drain() {
+            b.reuse();
+            if built_pool.len() < BUILT_POOL_MOST {
+                built_pool.push(b);
             }
+        }
+        persistent.reuse();
+        if let Some(b) = lent.as_mut() {
+            b.reuse();
         }
         singles.0 = 0;
         singles.1.reuse();
@@ -2179,7 +2179,7 @@ impl State {
         memo.clear();
         *input_vertex = None;
         *input_index = None;
-        input_copies.clear();
+        input_copies.reuse();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -5619,14 +5619,8 @@ impl State {
         match at {
             At::Slot(slot) => &mut self.table_slots[usize::from(compute)][usize::from(slot)].built,
             At::Persistent(i) => {
-                let i = i as usize;
-                if self.persistent.len() <= i {
-                    self.persistent.resize_with(i + 1, Box::default);
-                }
-                let b = &mut self.persistent[i];
-                b.used_since_reset = true;
-                b.idle_resets = 0;
-                b
+                let pool = &mut self.built_pool;
+                self.persistent.entry(i).or_insert_with(|| pool.pop().unwrap_or_default())
             }
         }
     }
@@ -5635,7 +5629,7 @@ impl State {
     fn built_ref(&self, compute: bool, at: At) -> &Built {
         match at {
             At::Slot(slot) => &self.table_slots[usize::from(compute)][usize::from(slot)].built,
-            At::Persistent(i) => &self.persistent[i as usize],
+            At::Persistent(i) => &self.persistent[&i],
         }
     }
 
