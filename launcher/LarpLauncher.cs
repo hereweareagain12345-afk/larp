@@ -1581,7 +1581,7 @@ namespace LarpLauncher
             cmbUpscaler.SelectedIndex = defUpscaler;
             cmbScale.SelectedIndex = 0;
             cmbFg.SelectedIndex = defFg;
-            cmbSharp.SelectedIndex = 0;
+            cmbSharp.SelectedIndex = 5;
             cmbBudget.SelectedIndex = defBudget;
             chkRtOff.Checked = defRtOff;
             chkWave32.Checked = defWave32;
