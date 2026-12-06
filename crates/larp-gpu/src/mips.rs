@@ -1690,8 +1690,9 @@ impl Store {
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         // `LARP_KEPT_MIPS_MB`: no more than that kept, whatever the heaps'
         // free space says (it counts every pool's holes, which a texture of
-        // another size does not fit: #889).
-        if let Some(cap) = kept_cap() {
+        // another size does not fit: #889). Defaults to `min(target/8, 512 MiB)`
+        // unless disabled via `LARP_KEPT_MIPS_MB=off`.
+        if let Some(cap) = kept_cap(f.target()) {
             while self.kept_bytes > cap {
                 if self.drop_oldest(frame).is_none() {
                     break;
@@ -1726,38 +1727,69 @@ impl Store {
     }
 }
 
-/// `LARP_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set (or
-/// not a number), as much as the card's budget leaves ([`Store::trim`]).
-fn kept_cap() -> Option<u64> {
-    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
-        if let Some(bytes) = cap {
-            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
-        }
-        cap
-    })
+/// `LARP_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; `off` disables
+/// the cap; unset defaults to `min(target / 8, 512 MiB)` ([`Store::trim`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeptCapSetting {
+    Auto,
+    Disabled,
+    Bytes(u64),
 }
 
-fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
-    let mb: u64 = value?.trim().parse().ok()?;
-    Some(mb.min(1 << 20) << 20)
+fn kept_cap(target_bytes: u64) -> Option<u64> {
+    static SETTING: std::sync::OnceLock<KeptCapSetting> = std::sync::OnceLock::new();
+    let setting = *SETTING.get_or_init(|| {
+        let s = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
+        match s {
+            KeptCapSetting::Bytes(bytes) => {
+                tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
+            }
+            KeptCapSetting::Disabled => {
+                tracing::info!("kept mip levels: cap disabled (LARP_KEPT_MIPS_MB=off)");
+            }
+            KeptCapSetting::Auto => {
+                let mb = (target_bytes / 8).min(512 << 20) >> 20;
+                tracing::info!(mb, "kept mip levels: auto cap min(budget/8, 512 MiB) (override with LARP_KEPT_MIPS_MB)");
+            }
+        }
+        s
+    });
+    match setting {
+        KeptCapSetting::Auto => Some((target_bytes / 8).min(512 << 20)),
+        KeptCapSetting::Disabled => None,
+        KeptCapSetting::Bytes(bytes) => Some(bytes),
+    }
+}
+
+fn parse_kept_cap(value: Option<&str>) -> KeptCapSetting {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return KeptCapSetting::Auto;
+    };
+    if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("unlimited") {
+        return KeptCapSetting::Disabled;
+    }
+    match raw.parse::<u64>() {
+        Ok(mb) => KeptCapSetting::Bytes(mb.min(1 << 20) << 20),
+        Err(_) => KeptCapSetting::Auto,
+    }
 }
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::parse_kept_cap;
+    use super::{KeptCapSetting, parse_kept_cap};
 
     #[test]
-    fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
-        assert_eq!(parse_kept_cap(None), None);
-        assert_eq!(parse_kept_cap(Some("")), None);
-        assert_eq!(parse_kept_cap(Some("lots")), None);
-        assert_eq!(parse_kept_cap(Some("-1")), None);
-        assert_eq!(parse_kept_cap(Some(" 512 ")), Some(512 << 20));
-        assert_eq!(parse_kept_cap(Some("0")), Some(0));
+    fn the_cap_is_megabytes_and_unset_is_auto_and_off_disables() {
+        assert_eq!(parse_kept_cap(None), KeptCapSetting::Auto);
+        assert_eq!(parse_kept_cap(Some("")), KeptCapSetting::Auto);
+        assert_eq!(parse_kept_cap(Some("lots")), KeptCapSetting::Auto);
+        assert_eq!(parse_kept_cap(Some("-1")), KeptCapSetting::Auto);
+        assert_eq!(parse_kept_cap(Some("off")), KeptCapSetting::Disabled);
+        assert_eq!(parse_kept_cap(Some("UNLIMITED")), KeptCapSetting::Disabled);
+        assert_eq!(parse_kept_cap(Some(" 512 ")), KeptCapSetting::Bytes(512 << 20));
+        assert_eq!(parse_kept_cap(Some("0")), KeptCapSetting::Bytes(0));
         // Never overflows.
-        assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+        assert_eq!(parse_kept_cap(Some("18446744073709551615")), KeptCapSetting::Bytes(1 << 40));
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the

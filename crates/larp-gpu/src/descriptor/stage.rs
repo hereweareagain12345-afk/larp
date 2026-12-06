@@ -2155,21 +2155,15 @@ fn range(view: &View) -> Option<(u64, u64)> {
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
-    static SLICE: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let slice = (SLICE.fetch_add(1, Relaxed) & 3) as usize;
     let now = frame + 1;
     let mut gone_table: Vec<Ended> = Vec::new();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        let mut ranged_gone: Vec<u32> = Vec::new();
         for (p, page) in table.0.iter().enumerate() {
-            if (p & 3) != slice {
-                continue;
-            }
             let Some(page) = page.get() else { continue };
             for (n, e) in page.iter().enumerate() {
                 let used = e.used.load(Relaxed);
@@ -2196,14 +2190,10 @@ pub(crate) fn sweep() {
                     count(let_go);
                     gone_table.push(Ended::Kept(kept));
                 }
-                ranged_gone.push((p * PAGE + n) as u32);
-            }
-        }
-        if !ranged_gone.is_empty()
-            && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        {
-            for id in ranged_gone {
-                ranged.remove(id);
+                // Under the entry's lock: a making of it inserts its range so.
+                if let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    ranged.remove((p * PAGE + n) as u32);
+                }
             }
         }
     }
