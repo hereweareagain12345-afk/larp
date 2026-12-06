@@ -122,7 +122,7 @@
 //! [`ways`]); so does one whose bytes a list cannot name so, and one read
 //! by a stage whose program takes its entry as a slot alone, made at a bind.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
@@ -407,20 +407,54 @@ pub(crate) struct Framed {
 struct Order {
     /// The last serial given (0: none yet).
     serial: u64,
-    /// The serials of the live lists.
-    live: BTreeSet<u64>,
+    /// The serials of the live lists, mapped to the frame number when each
+    /// became live (used to evict abandoned/unsubmitted lists that would
+    /// otherwise trap all 262,144 staged slots and leak `ended` indefinitely).
+    live: BTreeMap<u64, u64>,
     /// What ended, with its stamp (`serial` when it ended), in the order of
     /// the stamps.
     ended: VecDeque<(u64, Ended)>,
 }
 
-static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
+static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeMap::new(), ended: VecDeque::new() });
+
+/// Evict abandoned live-list serials older than this many frames when `ended`
+/// backs up past [`STALE_RECLAIM_THRESHOLD`]. Normal in-flight lists finish
+/// within 2-4 frames; a list still marked live after 300 frames (~5-10 s) was
+/// recorded and abandoned without submit/reset.
+const STALE_LIVE_FRAMES: u64 = 300;
+const STALE_RECLAIM_THRESHOLD: usize = 1 << 14;
 
 impl Order {
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
-        let oldest = self.live.first().copied().unwrap_or(u64::MAX);
+        if self.ended.len() >= STALE_RECLAIM_THRESHOLD {
+            let now_frame = crate::frame::current();
+            let mut evicted = 0u64;
+            let mut oldest_age = 0u64;
+            while let Some((&serial, &born)) = self.live.first_key_value() {
+                let age = now_frame.saturating_sub(born);
+                if age < STALE_LIVE_FRAMES {
+                    break;
+                }
+                self.live.remove(&serial);
+                evicted += 1;
+                oldest_age = oldest_age.max(age);
+            }
+            if evicted > 0 {
+                static LOGGED: AtomicU64 = AtomicU64::new(0);
+                if LOGGED.fetch_add(1, Relaxed) < 8 {
+                    tracing::warn!(
+                        evicted,
+                        age_frames = oldest_age,
+                        waiting = self.ended.len(),
+                        "staged views: evicted stale live list(s) to unblock staged slot reclamation"
+                    );
+                }
+            }
+        }
+        let oldest = self.live.first_key_value().map_or(u64::MAX, |(&s, _)| s);
         let mut ready = Vec::new();
         while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
             if let Some((_, ended)) = self.ended.pop_front() {
@@ -492,7 +526,7 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
         // it: said once.)
         if order.ended.len() > WAITING_MOST {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            let age = order.serial - order.live.first().copied().unwrap_or(order.serial);
+            let age = order.serial - order.live.first_key_value().map_or(order.serial, |(&s, _)| s);
             ONCE.call_once(|| {
                 tracing::warn!(
                     waiting = order.ended.len(),
@@ -533,7 +567,7 @@ impl Live {
             order.serial += 1;
             self.0 = order.serial;
             let serial = self.0;
-            order.live.insert(serial);
+            order.live.insert(serial, crate::frame::current());
         }
         self.0
     }
@@ -2546,7 +2580,7 @@ pub(crate) fn line(frames: f64) {
     );
     let (waiting, live, oldest, serial) = {
         let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        (order.ended.len(), order.live.len(), order.live.first().copied(), order.serial)
+        (order.ended.len(), order.live.len(), order.live.first_key_value().map(|(&s, _)| s), order.serial)
     };
     let oldest = oldest.map_or_else(|| "none".to_owned(), |first| format!("made live {} lists ago", serial - first));
     static SERIAL_SEEN: AtomicU64 = AtomicU64::new(0);
