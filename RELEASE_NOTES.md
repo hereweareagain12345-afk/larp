@@ -1,11 +1,11 @@
-﻿# GTA VI · larp Optimized Edition `v2026.12.06-opt` (AMD & NVIDIA · Bilingual EN/中文)
+﻿# LARP VRAM & Frame-Pacing Fix · 显存防碎片防掉帧版 `v2026.12.06-opt` (AMD & NVIDIA · Bilingual EN/中文)
 
 ## Downloads / 下载
 
 | Package / 安装包 | Target GPU / 适用显卡 | Size / 大小 | SHA-256 |
 |---|---|---|---|
-| `larp-amd-portable-v2026.12.06.zip` | AMD Radeon RX 5000–9000 (RDNA 1–4) | 140.12 MB | `E909E2BAC564B4492BAB11F0BCFD8F93CF03AD561032B3F7C7CCB20C1825EF4A` |
-| `larp-nvidia-portable-v2026.12.06.zip` | NVIDIA GeForce RTX 20–50 & GTX | 144.89 MB | `4BB9C6CBE84FF011CD99FAF9AC503EB56AE36331694D7319A439FB58F3CBE2BD` |
+| `larp-amd-portable-v2026.12.06.zip` | AMD Radeon RX 5000–9000 (RDNA 1–4) | 140.12 MB | `13F5C78F5858BFD982250F0A5D03D8969E3E4641D0A89439E58EF07CB476DE18` |
+| `larp-nvidia-portable-v2026.12.06.zip` | NVIDIA GeForce RTX 20–50 & GTX | 144.89 MB | `DDB38754B1B257528F854AEFD7F82EE1117B30D8096F359F5FC7F16351DEB1B9` |
 
 > **Important / 重要提示**: Extract to an **ASCII-only** folder (e.g. `D:\gta\larp-amd` or `D:\gta\larp-nvidia`). Non-ASCII / Chinese characters in the path cause NVIDIA NGX (DLSS / Frame Generation) to fail with `-1160773628`.
 
@@ -23,4 +23,4 @@
 ### Bilingual GUI Launcher, HDR & Audio / 中英双语启动器、HDR 与音频
 - **Auto-detects Windows language** (简体中文 / English) + 1-click top-right switcher synced with in-game `F10` overlay.
 - **All 89 `settings.ini` Graphics Options** with category filter, live search, and 4 one-click presets.
-- **HDR10 Toggle** (`LARP_HDR`), **FSR FG Version Pin** (`LARP_FSR_FG_VERSION`), **Audio Anti-Crackle** (`LARP_DSP_GAIN` / `LARP_DSP_CONVOLVE`), and **5s DRED Crash Log Preservation**.
+- **HDR10 Toggle** (`LARP_HDR`), **Default Upscaler Sharpening = Off (0.0)**, **FSR FG Version Pin** (`LARP_FSR_FG_VERSION`), **Audio Anti-Crackle** (`LARP_DSP_GAIN` / `LARP_DSP_CONVOLVE`), and **5s DRED Crash Log Preservation**.

@@ -1,4 +1,4 @@
-# GTA VI · larp 双卡优化版（AMD & NVIDIA · 中英双语）
+# LARP 显存防碎片防掉帧版（AMD & NVIDIA · 中英双语）
 
 [English](README.md) | **简体中文**
 

@@ -1,4 +1,4 @@
-# GTA VI · larp Optimized Edition (AMD & NVIDIA)
+# LARP VRAM & Frame-Pacing Fix (AMD & NVIDIA)
 
 **English** | [简体中文](README.zh-CN.md)
 
